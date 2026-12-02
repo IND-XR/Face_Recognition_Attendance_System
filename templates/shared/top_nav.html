@@ -1,0 +1,28 @@
+<header class="top-navbar">
+  <a
+    class="top-navbar-brand"
+    href="{{ url_for('dashboard') if session.get('role') == 'Admin' else url_for('lec_dashboard') }}"
+  >
+    Attendance System
+  </a>
+
+  <nav class="top-navbar-links" aria-label="Primary navigation">
+    {% if session.get('role') == 'Admin' %}
+    <a class="top-navbar-link{% if request.endpoint == 'dashboard' %} active{% endif %}" href="{{ url_for('dashboard') }}" {% if request.endpoint == 'dashboard' %}aria-current="page"{% endif %}>Dashboard</a>
+    <a class="top-navbar-link{% if request.endpoint == 'manage_courses' %} active{% endif %}" href="{{ url_for('manage_courses') }}" {% if request.endpoint == 'manage_courses' %}aria-current="page"{% endif %}>Manage Courses</a>
+    <a class="top-navbar-link{% if request.endpoint == 'manage_venues' %} active{% endif %}" href="{{ url_for('manage_venues') }}" {% if request.endpoint == 'manage_venues' %}aria-current="page"{% endif %}>Create Venue</a>
+    <a class="top-navbar-link{% if request.endpoint == 'manage_lectures' %} active{% endif %}" href="{{ url_for('manage_lectures') }}" {% if request.endpoint == 'manage_lectures' %}aria-current="page"{% endif %}>Manage Lectures</a>
+    <a class="top-navbar-link{% if request.endpoint == 'manage_students' %} active{% endif %}" href="{{ url_for('manage_students') }}" {% if request.endpoint == 'manage_students' %}aria-current="page"{% endif %}>Manage Students</a>
+    {% else %}
+    <a class="top-navbar-link{% if request.endpoint == 'lec_dashboard' %} active{% endif %}" href="{{ url_for('lec_dashboard') }}" {% if request.endpoint == 'lec_dashboard' %}aria-current="page"{% endif %}>Take Attendance</a>
+    <a class="top-navbar-link{% if request.endpoint == 'view_attendance' %} active{% endif %}" href="{{ url_for('view_attendance') }}" {% if request.endpoint == 'view_attendance' %}aria-current="page"{% endif %}>View Attendance</a>
+    <a class="top-navbar-link{% if request.endpoint == 'lec_student' %} active{% endif %}" href="{{ url_for('lec_student') }}" {% if request.endpoint == 'lec_student' %}aria-current="page"{% endif %}>Students</a>
+    <a class="top-navbar-link{% if request.endpoint == 'download_attendance' %} active{% endif %}" href="{{ url_for('download_attendance') }}" {% if request.endpoint == 'download_attendance' %}aria-current="page"{% endif %}>Download Attendance</a>
+    {% endif %}
+  </nav>
+
+  <div class="top-navbar-actions">
+    <span class="top-navbar-role">{{ session.get('role', '') }}</span>
+    <a class="top-navbar-logout" href="{{ url_for('logout') }}">Logout</a>
+  </div>
+</header>
