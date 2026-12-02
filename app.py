@@ -1,5 +1,4 @@
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, send_file
-from flask_mysqldb import MySQL  # Add this import
 from db_connection import (
     check_user_login,
     get_total_students,
@@ -31,7 +30,11 @@ from db_connection import (
     get_attendance_for_unit
 )
 from functools import wraps
-import MySQLdb
+import psycopg
+from psycopg.rows import dict_row
+from db_connection import COLUMN_NAMES
+from werkzeug.security import generate_password_hash
+from flask import g
 from data import capture_student_image
 import os
 import sys
@@ -43,28 +46,45 @@ import signal
 import openpyxl
 from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
-from flask_cors import CORS
 
 app = Flask(__name__)
-app.secret_key = 'your_secret_key_here'  # Add this if not already present
+app.secret_key = os.environ["FLASK_SECRET_KEY"]
+
+# ==========================================
+# POSTGRESQL CONFIGURATION
+# ==========================================
+
+def get_request_db():
+    if "db" not in g:
+        connection = get_db_connection()
+
+        if connection is None:
+            raise RuntimeError("Database connection failed")
+
+        g.db = connection
+
+    return g.db
 
 
+@app.teardown_appcontext
+def close_request_db(exception=None):
+    connection = g.pop("db", None)
 
-# @app.route('/favicon.ico')
-# def favicon():
-#     return '', 204
+    if connection is not None:
+        connection.close()
 
-# MySQL Configuration
-app.config['MYSQL_HOST'] = 'localhost'
-app.config['MYSQL_USER'] = 'root'
-app.config['MYSQL_PASSWORD'] = 'anmol150'
-app.config['MYSQL_DB'] = 'new11'
 
-mysql = MySQL(app)  # Initialize MySQL
+# Preserve existing camelCase column names
+def camelcase_row(cursor):
+    names = [
+        COLUMN_NAMES.get(col.name, col.name)
+        for col in cursor.description
+    ] if cursor.description else []
 
-CORS(app, supports_credentials=True)
+    def make_row(values):
+        return dict(zip(names, values))
 
-app.secret_key = "super_secret_key"
+    return make_row
 
 # Add this decorator definition before your routes
 def role_required(required_role):
@@ -81,17 +101,18 @@ def role_required(required_role):
         return decorated_function
     return decorator
 
+def login_required(f):
+    @wraps(f)
+    def wrapped(*args, **kwargs):
+        if session.get("role") not in ("Admin", "Lecturer"):
+            return redirect(url_for("login"))
+        return f(*args, **kwargs)
+    return wrapped
+
+
 @app.route('/')
 def home():
     return redirect(url_for('login'))
-
-@app.before_request
-def log_request():
-    print("➡️ Request:", request.method, request.url)
-
-@app.route('/favicon.ico')
-def favicon():
-    return '', 204
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
@@ -108,7 +129,7 @@ def login():
             session['email'] = user['emailAddress']
             session['role'] = role
             session['user_id'] = user['id']
-            print(f"Session created: {session}")
+
             
             if role == 'Admin':
                 return redirect(url_for('dashboard'))
@@ -120,6 +141,7 @@ def login():
     return render_template('login.html')
 
 @app.route('/dashboard')
+@role_required("Admin")
 def dashboard():
     if 'email' not in session:
         return redirect(url_for('login'))  # Prevent access if not logged in
@@ -153,8 +175,9 @@ def logout():
     return redirect(url_for('login'))  # Redirect to login page
 
 @app.route('/manage_courses')
+@role_required("Admin")
 def manage_courses():
-    cursor = mysql.connection.cursor(MySQLdb.cursors.DictCursor)
+    cursor = get_request_db().cursor(row_factory=camelcase_row)
     
     # Courses with faculty name and counts
     cursor.execute("""
@@ -164,7 +187,7 @@ def manage_courses():
             c.facultyID,
             (SELECT COUNT(*) FROM tblunit u WHERE u.courseID = c.courseCode) AS total_units,
             (SELECT COUNT(*) FROM tblstudents s WHERE s.courseCode = c.courseCode) AS total_students,
-            DATE_FORMAT(c.dateCreated, '%Y-%m-%d') AS dateCreated
+            TO_CHAR(c.dateCreated, 'YYYY-MM-DD') AS dateCreated
         FROM tblcourse c
         ORDER BY c.dateCreated DESC
     """)
@@ -177,7 +200,7 @@ def manage_courses():
             u.name,
             c.name AS course,
             (SELECT COUNT(*) FROM tblstudents s WHERE s.courseCode = u.courseID) AS total_students,
-            DATE_FORMAT(u.dateCreated, '%Y-%m-%d') AS dateCreated
+            TO_CHAR(u.dateCreated, 'YYYY-MM-DD') AS dateCreated
         FROM tblunit u
         LEFT JOIN tblcourse c ON u.courseID = c.courseCode
         ORDER BY u.dateCreated DESC
@@ -192,7 +215,7 @@ def manage_courses():
             (SELECT COUNT(*) FROM tblcourse c WHERE c.facultyID = f.facultyCode) AS total_courses,
             (SELECT COUNT(*) FROM tblstudents s WHERE s.faculty = f.facultyCode) AS total_students,
             (SELECT COUNT(*) FROM tbllecturer l WHERE l.facultyCode = f.facultyCode) AS total_lectures,
-            DATE_FORMAT(f.dateRegistered, '%Y-%m-%d') AS dateCreated
+            TO_CHAR(f.dateRegistered, 'YYYY-MM-DD') AS dateCreated
         FROM tblfaculty f
         ORDER BY f.dateRegistered DESC
     """)
@@ -202,12 +225,13 @@ def manage_courses():
     return render_template('admin/course.html', courses=courses, units=units, faculties=faculties)
 
 @app.route('/manage_lectures')
+@role_required("Admin")
 def manage_lectures():
     if 'email' not in session:
         return redirect(url_for('login'))
 
     # Fetch lecturers with their associated course
-    cursor = mysql.connection.cursor(MySQLdb.cursors.DictCursor)
+    cursor = get_request_db().cursor(row_factory=camelcase_row)
     cursor.execute("""
         SELECT
             l.id,
@@ -216,9 +240,9 @@ def manage_lectures():
             l.emailAddress,
             l.phoneNo,
             l.facultyCode,
-            c.name AS course  # Alias course name as 'course' to match template
+            c.name AS course  
         FROM tbllecturer l
-        LEFT JOIN tblcourse c ON l.courseCode = c.courseCode # Join on courseCode
+        LEFT JOIN tblcourse c ON l.courseCode = c.courseCode 
         ORDER BY l.firstName
     """)
     lecturers = cursor.fetchall()
@@ -231,6 +255,7 @@ def manage_lectures():
                          total_lecturers=total_lecturers)
 
 @app.route('/manage_students')
+@role_required("Admin")
 def manage_students():
     if 'email' not in session:
         return redirect(url_for('login'))
@@ -243,6 +268,7 @@ def manage_students():
                          total_students=total_students)
 
 @app.route('/manage_venues')
+@role_required("Admin")
 def manage_venues():
     if 'email' not in session:
         return redirect(url_for('login'))
@@ -255,6 +281,7 @@ def manage_venues():
                          total_venues=total_venues)
 
 @app.route('/add_faculty', methods=['POST'])
+@role_required("Admin")
 def add_faculty():
     if 'email' not in session:
         return redirect(url_for('login'))
@@ -270,6 +297,7 @@ def add_faculty():
     return redirect(url_for('manage_courses'))
 
 @app.route('/add_course', methods=['POST'])
+@role_required("Admin")
 def add_course():
     try:
         data = request.get_json()
@@ -307,6 +335,7 @@ def add_course():
         })
 
 @app.route('/add_unit', methods=['POST'])
+@role_required("Admin")
 def add_unit():
     try:
         data = request.get_json()
@@ -317,7 +346,7 @@ def add_unit():
         print(f"Adding unit - Code: {unit_code}, Name: {unit_name}, Course: {course_id}")  # Debug print
         
         # Verify the course exists first
-        cursor = mysql.connection.cursor()
+        cursor = get_request_db().cursor()
         cursor.execute("SELECT courseCode FROM tblcourse WHERE courseCode = %s", (course_id,))
         course = cursor.fetchone()
         cursor.close()
@@ -344,6 +373,7 @@ def add_unit():
         })
 
 @app.route('/lec_dashboard')
+@role_required("Lecturer")
 def lec_dashboard():
     if 'user_id' not in session:
         return redirect(url_for('login'))
@@ -363,6 +393,7 @@ def lec_dashboard():
     return render_template('lecturer/lec_dashboard.html', lecturer=lecturer, courses=courses, faculties=faculties)
 
 @app.route('/get_units_by_course/<course_id>')
+@login_required
 def fetch_units_by_course(course_id):
     if 'user_id' not in session:
         return redirect(url_for('login'))
@@ -373,6 +404,7 @@ def fetch_units_by_course(course_id):
     return jsonify(units)
 
 @app.route('/get_students_by_course_unit')
+@login_required
 def fetch_students_by_course_unit():
     if 'user_id' not in session:
         return redirect(url_for('login'))
@@ -390,6 +422,7 @@ def fetch_students_by_course_unit():
     return jsonify(students)
 
 @app.route('/get_students_by_course/<course_id>')
+@login_required
 def fetch_students_by_course(course_id):
     if 'user_id' not in session:
         return redirect(url_for('login'))
@@ -400,6 +433,7 @@ def fetch_students_by_course(course_id):
     return jsonify(students)
 
 @app.route('/get_available_venues_by_faculty/<faculty_code>')
+@login_required
 def fetch_available_venues_by_faculty(faculty_code):
     if 'user_id' not in session:
         return redirect(url_for('login'))
@@ -410,6 +444,7 @@ def fetch_available_venues_by_faculty(faculty_code):
     return jsonify(venues)
 
 @app.route('/add_venue', methods=['GET', 'POST'])
+@role_required("Admin")
 def add_venue_route():
     if 'user_id' not in session:
         return redirect(url_for('login'))
@@ -435,9 +470,10 @@ def add_venue_route():
             return jsonify({'success': False, 'message': str(e)})
 
 @app.route('/get_faculties')
+@login_required
 def get_faculties_route():
     try:
-        cursor = mysql.connection.cursor(MySQLdb.cursors.DictCursor)
+        cursor = get_request_db().cursor(row_factory=camelcase_row)
         cursor.execute("""
             SELECT 
                 facultyCode,
@@ -456,12 +492,13 @@ def get_faculties_route():
         return jsonify([])
 
 @app.route('/add_lecturer', methods=['POST'])
+@role_required("Admin")
 def add_lecturer():
     try:
         data = request.get_json()
-        print("Received lecturer data:", data)  # Debug print
+        
 
-        cursor = mysql.connection.cursor(MySQLdb.cursors.DictCursor)
+        cursor = get_request_db().cursor(row_factory=camelcase_row)
 
         # Insert using the correct column names that match your table structure
         cursor.execute("""
@@ -469,22 +506,22 @@ def add_lecturer():
                 firstName,
                 lastName,
                 emailAddress,
-                phoneNo,           # Changed from phoneNumber to phoneNo
+                phoneNo,           
                 password,
                 facultyCode,
-                courseCode  # Added courseCode column
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s) # Added placeholder for courseCode
+                courseCode  
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s) 
         """, (
             data['firstName'],
             data['lastName'],
             data['email'],
             data['phone'],
-            data['password'],
+            generate_password_hash(data['password']),
             data['faculty'],
             data['course'] # Added course data
         ))
 
-        mysql.connection.commit()
+        get_request_db().commit()
         cursor.close()
 
         return jsonify({'success': True})
@@ -497,9 +534,10 @@ def add_lecturer():
         })
 
 @app.route('/get_courses_by_faculty/<faculty_code>')
+@login_required
 def get_courses_by_faculty_route(faculty_code):
     try:
-        cursor = mysql.connection.cursor(MySQLdb.cursors.DictCursor)
+        cursor = get_request_db().cursor(row_factory=camelcase_row)
         
         # Updated query to get courses by faculty code
         cursor.execute("""
@@ -525,14 +563,15 @@ def get_courses_by_faculty_route(faculty_code):
         return jsonify([])
 
 @app.route('/add_student', methods=['POST'])
+@role_required("Admin")
 def add_student():
     try:
         data = request.get_json()
         print("Received student data:", data)  # Debug print
         
         # Verify the course exists first
-        connection = get_db_connection()
-        cursor = connection.cursor(dictionary=True)
+        connection = get_request_db()
+        cursor = connection.cursor(row_factory=camelcase_row)
         
         cursor.execute("""
             SELECT courseCode, facultyID 
@@ -572,13 +611,12 @@ def add_student():
     finally:
         if 'cursor' in locals():
             cursor.close()
-        if 'connection' in locals() and connection.is_connected():
-            connection.close()
 
 @app.route('/get_overview_counts')
+@login_required
 def get_overview_counts():
     try:
-        cursor = mysql.connection.cursor(MySQLdb.cursors.DictCursor)
+        cursor = get_request_db().cursor(row_factory=camelcase_row)
         
         # Get real-time counts
         cursor.execute("""
@@ -606,9 +644,10 @@ def get_overview_counts():
         })
 
 @app.route('/get_courses_list')
+@login_required
 def get_courses_list():
     try:
-        cursor = mysql.connection.cursor(MySQLdb.cursors.DictCursor)
+        cursor = get_request_db().cursor(row_factory=camelcase_row)
         
         # Query to get all courses with their codes
         cursor.execute("""
@@ -632,9 +671,10 @@ def get_courses_list():
         return jsonify([])
 
 @app.route('/get_courses_for_student')
+@login_required
 def get_courses_for_student():
     try:
-        cursor = mysql.connection.cursor(MySQLdb.cursors.DictCursor)
+        cursor = get_request_db().cursor(row_factory=camelcase_row)
         
         # Updated query to get all necessary course information
         cursor.execute("""
@@ -646,7 +686,7 @@ def get_courses_for_student():
                 f.facultyCode
             FROM tblcourse c 
             LEFT JOIN tblfaculty f ON c.facultyID = f.facultyCode
-            WHERE c.courseCode IS NOT NULL  # Ensure courseCode exists
+            WHERE c.courseCode IS NOT NULL  
             ORDER BY c.name
         """)
         
@@ -662,6 +702,7 @@ def get_courses_for_student():
 
 
 @app.route('/get_venues_by_course/<int:course_id>')
+@login_required
 def get_venues_by_course_route(course_id):
     try:
         venues = get_venues_by_course(course_id)
@@ -672,6 +713,7 @@ def get_venues_by_course_route(course_id):
 
 
 @app.route('/capture_student_image', methods=['POST'])
+@role_required("Admin")
 def handle_capture_image():
     try:
         data = request.get_json()
@@ -714,6 +756,7 @@ def handle_capture_image():
 attendance_process = None  # Global variable (for demo; use a better approach for production)
 
 @app.route('/launch_attendance', methods=['POST'])
+@role_required("Lecturer")
 def launch_attendance():
     global attendance_process
     try:
@@ -729,8 +772,8 @@ def launch_attendance():
             })
 
         # Get course code from course ID and unit code from unit ID
-        connection = get_db_connection()
-        cursor = connection.cursor(dictionary=True)
+        connection = get_request_db()
+        cursor = connection.cursor(row_factory=camelcase_row)
 
         cursor.execute("SELECT courseCode FROM tblcourse WHERE id = %s", (course_id,))
         course = cursor.fetchone()
@@ -739,7 +782,6 @@ def launch_attendance():
         unit = cursor.fetchone()
 
         cursor.close()
-        connection.close()
 
         if not course:
             return jsonify({
@@ -795,8 +837,8 @@ def launch_attendance():
         })
 
 @app.route('/get_attendance_status', methods=['GET'])
+@role_required("Lecturer")
 def get_attendance_status():
-    print("Current session:", dict(session))
     if 'user_id' not in session:
         return jsonify({'error': 'Unauthorized access'}), 401
 
@@ -808,8 +850,8 @@ def get_attendance_status():
         return jsonify({'error': 'Missing required parameters'}), 400
 
     try:
-        connection = get_db_connection()
-        cursor = connection.cursor(dictionary=True)
+        connection = get_request_db()
+        cursor = connection.cursor(row_factory=camelcase_row)
 
         # First, get the unitCode from the unit_id
         cursor.execute("SELECT unitCode FROM tblunit WHERE id = %s", (unit_id,))
@@ -817,7 +859,6 @@ def get_attendance_status():
 
         if not unit:
             cursor.close()
-            connection.close()
             return jsonify({'error': 'Unit not found'}), 404
 
         unit_code = unit['unitCode']
@@ -833,8 +874,8 @@ def get_attendance_status():
         JOIN tblunit u ON u.courseID = c.courseCode
         LEFT JOIN tblattendance ta ON s.registrationNumber = ta.studentRegistrationNumber
                                     AND ta.unit = %s
-                                    AND ta.venueId = %s
-                                    AND DATE(ta.dateMarked) = CURDATE()
+                                    AND ta.venueId = %s::text
+                                    AND DATE(ta.dateMarked) = CURRENT_DATE
         WHERE c.id = %s AND u.id = %s
         """
 
@@ -842,7 +883,6 @@ def get_attendance_status():
         attendance_data = cursor.fetchall()
 
         cursor.close()
-        connection.close()
 
         # Convert list of dicts to a dictionary with registrationNumber as key for easy lookup in JS
         attendance_dict = {row['registrationNumber'].strip().upper(): row['attendanceStatus'] for row in attendance_data}
@@ -854,12 +894,14 @@ def get_attendance_status():
         return jsonify({'error': 'Internal server error'}), 500
 
 @app.route('/view_attendance')
+@role_required("Lecturer")
 def view_attendance():
     if 'user_id' not in session:
         return redirect(url_for('login'))
     return render_template('lecturer/view_attendance.html')
 
 @app.route('/get_attendance_records')
+@login_required
 def get_attendance_records():
     course_id = request.args.get('course_id')
     unit_id = request.args.get('unit_id')
@@ -889,26 +931,29 @@ def get_attendance_records():
     return jsonify(result)
 
 @app.route('/lec_student')
+@role_required("Lecturer")
 def lec_student():
     if 'user_id' not in session:
         return redirect(url_for('login'))
     return render_template('lecturer/lec_student.html')
 
 @app.route('/download_attendance')
+@role_required("Lecturer")
 def download_attendance():
     if 'user_id' not in session:
         return redirect(url_for('login'))
     return render_template('lecturer/download_attendance.html')
 
 @app.route('/get_attendance_matrix')
+@login_required
 def get_attendance_matrix():
     course_id = request.args.get('course_id')
     unit_id = request.args.get('unit_id')
     if not course_id or not unit_id:
         return jsonify({"dates": [], "students": []})
 
-    connection = get_db_connection()
-    cursor = connection.cursor(dictionary=True)
+    connection = get_request_db()
+    cursor = connection.cursor(row_factory=camelcase_row)
     # Get all unique dates for this course/unit
     cursor.execute("""
         SELECT DISTINCT DATE(ta.dateMarked) as dateMarked
@@ -940,7 +985,6 @@ def get_attendance_matrix():
     """, (course_id, unit_id))
     records = cursor.fetchall()
     cursor.close()
-    connection.close()
 
     # Build matrix
     student_map = {reg['registrationNumber']: {"registrationNumber": reg['registrationNumber'], "name": reg['name'], "attendance": {}} for reg in students}
@@ -963,11 +1007,12 @@ def get_attendance_matrix():
     })
 
 @app.route('/delete_student', methods=['POST'])
+@role_required("Admin")
 def delete_student():
     reg_no = request.json.get('registrationNumber')
     if not reg_no:
         return jsonify({'success': False, 'message': 'Missing registration number'})
-    connection = get_db_connection()
+    connection = get_request_db()
     cursor = connection.cursor()
     try:
         # Delete attendance records first
@@ -977,7 +1022,6 @@ def delete_student():
         connection.commit()
         deleted = cursor.rowcount
         cursor.close()
-        connection.close()
         # Delete the student's image folder
         image_folder = os.path.join('static', 'face_data', reg_no)
         try:
@@ -994,52 +1038,53 @@ def delete_student():
         return jsonify({'success': False, 'message': str(e)})
 
 @app.route('/delete_lecturer', methods=['POST'])
+@role_required("Admin")
 def delete_lecturer():
     lecturer_id = request.json.get('id')
     if not lecturer_id:
         return jsonify({'success': False, 'message': 'Missing lecturer id'})
-    connection = get_db_connection()
+    connection = get_request_db()
     cursor = connection.cursor()
     cursor.execute("DELETE FROM tbllecturer WHERE id = %s", (lecturer_id,))
     connection.commit()
     cursor.close()
-    connection.close()
     return jsonify({'success': True})
 
 @app.route('/delete_room', methods=['POST'])
+@role_required("Admin")
 def delete_room():
     room_id = request.json.get('id')
     if not room_id:
         return jsonify({'success': False, 'message': 'Missing room id'})
-    connection = get_db_connection()
+    connection = get_request_db()
     cursor = connection.cursor()
     cursor.execute("DELETE FROM tblvenue WHERE id = %s", (room_id,))
     connection.commit()
     cursor.close()
-    connection.close()
     return jsonify({'success': True})
 
 @app.route('/delete_course', methods=['POST'])
+@role_required("Admin")
 def delete_course():
     course_id = request.json.get('id')
     if not course_id:
         return jsonify({'success': False, 'message': 'Missing course id'})
-    connection = get_db_connection()
+    connection = get_request_db()
     cursor = connection.cursor()
     cursor.execute("DELETE FROM tblcourse WHERE id = %s", (course_id,))
     connection.commit()
     cursor.close()
-    connection.close()
     return jsonify({'success': True})
 
 @app.route('/delete_unit', methods=['POST'])
+@role_required("Admin")
 def delete_unit():
     try:
         unit_code = request.json.get('unitCode')
         if not unit_code:
             return jsonify({'success': False, 'message': 'Missing unit code'})
             
-        connection = get_db_connection()
+        connection = get_request_db()
         cursor = connection.cursor()
         
         # First check if unit exists and get its course
@@ -1052,7 +1097,6 @@ def delete_unit():
         
         if not unit:
             cursor.close()
-            connection.close()
             return jsonify({'success': False, 'message': 'Unit not found'})
             
         # Get all students in this course
@@ -1071,7 +1115,6 @@ def delete_unit():
                     WHERE studentRegistrationNumber = %s AND unit = %s
                 """, (student[0], unit_code))
             
-            connection.commit()
         
         # Now delete the unit
         cursor.execute("DELETE FROM tblunit WHERE unitCode = %s", (unit_code,))
@@ -1079,46 +1122,46 @@ def delete_unit():
         
         deleted = cursor.rowcount
         cursor.close()
-        connection.close()
         
         if deleted > 0:
             return jsonify({'success': True, 'message': 'Unit deleted successfully'})
         else:
             return jsonify({'success': False, 'message': 'Failed to delete unit'})
             
-    except MySQLdb.Error as e:
-        print(f"MySQL Error: {e}")
+    except psycopg.Error as e:
+        print(f"PostgreSQL Error: {e}")
         return jsonify({'success': False, 'message': f'Database error: {str(e)}'})
     except Exception as e:
         print(f"Error deleting unit: {e}")
         return jsonify({'success': False, 'message': f'Error: {str(e)}'})
 
 @app.route('/delete_faculty', methods=['POST'])
+@role_required("Admin")
 def delete_faculty():
     code = request.json.get('code')
     if not code:
         return jsonify({'success': False, 'message': 'Missing faculty code'})
-    connection = get_db_connection()
+    connection = get_request_db()
     cursor = connection.cursor()
     cursor.execute("DELETE FROM tblfaculty WHERE facultyCode = %s", (code,))
     connection.commit()
     cursor.close()
-    connection.close()
     return jsonify({'success': True})
 
 @app.route('/export_attendance_excel')
+@login_required
 def export_attendance_excel():
     course_id = request.args.get('course_id')
     unit_id = request.args.get('unit_id')
     date = request.args.get('date')  # <-- Get the date from the request
 
     # Fetch attendance data for the given course/unit/date
-    connection = get_db_connection()
-    cursor = connection.cursor(dictionary=True)
+    connection = get_request_db()
+    cursor = connection.cursor(row_factory=camelcase_row)
     cursor.execute("""
         SELECT s.registrationNumber, CONCAT(s.firstName, ' ', s.lastName) as name, c.name as course, u.name as unit,
                v.className as venue,  -- <--- Add this line
-               IFNULL(a.attendanceStatus, 'Absent') as attendanceStatus
+               COALESCE(a.attendanceStatus, 'Absent') as attendanceStatus
         FROM tblstudents s
         JOIN tblcourse c ON s.courseCode = c.courseCode
         JOIN tblunit u ON u.courseID = c.courseCode
@@ -1126,13 +1169,12 @@ def export_attendance_excel():
             ON a.studentRegistrationNumber = s.registrationNumber 
             AND a.unit = u.unitCode 
             AND DATE(a.dateMarked) = %s
-        LEFT JOIN tblvenue v ON a.venueId = v.id  -- <--- Add this line
+        LEFT JOIN tblvenue v ON a.venueId = v.id::text  -- <--- Add this line
         WHERE c.id = %s AND u.id = %s
         ORDER BY s.registrationNumber
     """, (date, course_id, unit_id))
     data = cursor.fetchall()
     cursor.close()
-    connection.close()
 
     # Prepare Excel workbook
     wb = openpyxl.Workbook()
@@ -1140,7 +1182,7 @@ def export_attendance_excel():
     ws.title = "Attendance"
 
     # 1. University name at the top (centered and bold)
-    university_name = "Attendance System"
+    university_name = "South Eastern University of Sri Lanka"
     ws.merge_cells('A1:C1')  # Adjust range if you have more columns
     ws['A1'] = university_name
     ws['A1'].font = Font(size=16, bold=True)
@@ -1197,6 +1239,7 @@ def export_attendance_excel():
     return send_file(output, as_attachment=True, download_name='attendance.xlsx', mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
 @app.route('/stop_attendance', methods=['POST'])
+@role_required("Lecturer")
 def stop_attendance():
     global attendance_process
     if attendance_process and attendance_process.poll() is None:
@@ -1208,17 +1251,17 @@ def stop_attendance():
         return jsonify({'success': False, 'message': 'No running attendance process'})
 
 @app.route('/get_lecture_dates')
+@login_required
 def get_lecture_dates():
     course_id = request.args.get('course_id')
     unit_id = request.args.get('unit_id')
-    connection = get_db_connection()
-    cursor = connection.cursor(dictionary=True)
+    connection = get_request_db()
+    cursor = connection.cursor(row_factory=camelcase_row)
     # Get the unitCode for the selected unit_id
     cursor.execute("SELECT unitCode FROM tblunit WHERE id = %s", (unit_id,))
     unit = cursor.fetchone()
     if not unit:
         cursor.close()
-        connection.close()
         return jsonify([])
     unit_code = unit['unitCode']
     # Get the courseCode for the selected course_id
@@ -1226,7 +1269,6 @@ def get_lecture_dates():
     course = cursor.fetchone()
     if not course:
         cursor.close()
-        connection.close()
         return jsonify([])
     course_code = course['courseCode']
     # Now get all unique dates where attendance was launched for this course/unit
@@ -1238,19 +1280,17 @@ def get_lecture_dates():
     """, (course_code, unit_code))
     dates = [row['dateMarked'].strftime('%Y-%m-%d') for row in cursor.fetchall()]
     cursor.close()
-    connection.close()
     return jsonify(dates)
 
-
-
 @app.route('/export_view_attendance_excel')
+@login_required
 def export_view_attendance_excel():
     course_id = request.args.get('course_id')
     unit_id = request.args.get('unit_id')
     date = request.args.get('date')
 
-    connection = get_db_connection()
-    cursor = connection.cursor(dictionary=True)
+    connection = get_request_db()
+    cursor = connection.cursor(row_factory=camelcase_row)
 
     # Fetch course and unit names
     cursor.execute("SELECT name FROM tblcourse WHERE id = %s", (course_id,))
@@ -1262,7 +1302,7 @@ def export_view_attendance_excel():
 
     cursor.execute("""
         SELECT s.registrationNumber, CONCAT(s.firstName, ' ', s.lastName) as name, 
-               IFNULL(a.attendanceStatus, 'Absent') as attendanceStatus
+               COALESCE(a.attendanceStatus, 'Absent') as attendanceStatus
         FROM tblstudents s
         JOIN tblcourse c ON s.courseCode = c.courseCode
         JOIN tblunit u ON u.courseID = c.courseCode
@@ -1275,7 +1315,6 @@ def export_view_attendance_excel():
     """, (date, course_id, unit_id))
     data = cursor.fetchall()
     cursor.close()
-    connection.close()
 
     # Prepare Excel workbook
     import openpyxl
@@ -1324,6 +1363,7 @@ def export_view_attendance_excel():
     return send_file(output, as_attachment=True, download_name='view_attendance.xlsx', mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
 @app.route('/export_download_attendance_excel')
+@login_required
 def export_download_attendance_excel():
     import openpyxl
     from openpyxl.styles import Alignment, Font
@@ -1332,8 +1372,8 @@ def export_download_attendance_excel():
     course_id = request.args.get('course_id')
     unit_id = request.args.get('unit_id')
 
-    connection = get_db_connection()
-    cursor = connection.cursor(dictionary=True)
+    connection = get_request_db()
+    cursor = connection.cursor(row_factory=camelcase_row)
 
     # Get course, unit, and faculty names
     cursor.execute("SELECT name, facultyID FROM tblcourse WHERE id = %s", (course_id,))
@@ -1380,7 +1420,6 @@ def export_download_attendance_excel():
     """, (course_id, unit_id))
     records = cursor.fetchall()
     cursor.close()
-    connection.close()
 
     # Build matrix
     student_map = {reg['registrationNumber']: {"registrationNumber": reg['registrationNumber'], "name": reg['name'], "attendance": {}} for reg in students}
@@ -1457,8 +1496,5 @@ def export_download_attendance_excel():
     output.seek(0)
     return send_file(output, as_attachment=True, download_name='download_attendance.xlsx', mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
-# if __name__ == '__main__':
-#     app.run(debug=True,host="127.0.0.1",port=5000)
-
-if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=True, ssl_context=('cert.pem', 'key.pem'))
+if __name__ == '__main__':
+    app.run(debug=False)

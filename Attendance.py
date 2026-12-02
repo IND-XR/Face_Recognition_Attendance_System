@@ -9,15 +9,7 @@ import time
 import platform
 import sys
 import csv
-# Assuming you have a db_connection.py similar to app.py or define the connection here
-# For now, I'll add placeholders for database interaction. You'll need to integrate
-# your actual database connection logic here.
-import MySQLdb # Import MySQLdb
-from db_connection import get_db_connection # Import the actual connection function
-
-# --- Placeholder for Database Connection (REPLACE WITH YOUR ACTUAL DB CONNECTION) ---
-# REMOVED PLACEHOLDER
-# --- End Placeholder ---
+from db_connection import get_db_connection
 
 
 # Configuration
@@ -129,64 +121,44 @@ print(f"- Students with valid encodings: {', '.join(processed_students)}", flush
 print("ENCODING_COMPLETE", flush=True)
 
 def mark_attendance(reg_number, unit_code, venue_id):
-    """Mark attendance in the database if not already recorded for this session"""
+    """Mark attendance once per student, unit, venue and date."""
     if reg_number in attended_students_session:
-        # print(f"Attendance already marked for {reg_number} in this session.")
         return
 
-    conn = None
-    cursor = None
     try:
         conn = get_db_connection()
         if conn is None:
-             print("Database connection failed in mark_attendance.")
-             return
-        
-        cursor = conn.cursor()
-
-        # Check if attendance is already marked for this student, unit, venue, and today
-        # Note: You might want a more sophisticated check depending on your requirements
-        # This example checks if the student is marked present for this unit/venue today
-        query = """
-        SELECT COUNT(*) 
-        FROM tblattendance 
-        WHERE studentRegistrationNumber = %s 
-          AND unit = %s 
-          AND venueId = %s 
-          AND DATE(dateMarked) = CURDATE()
-        """
-        cursor.execute(query, (reg_number, unit_code, venue_id))
-        result = cursor.fetchone()
-        
-        if result and result[0] > 0:
-            # print(f"Attendance already exists for {reg_number} for {unit_code} at {venue_id} today.")
-            attended_students_session.add(reg_number) # Add to session set even if already in DB
+            print("Database connection failed in mark_attendance.")
             return
 
-        # If not already marked, insert new attendance record
-        insert_query = """
-        INSERT INTO tblattendance (studentRegistrationNumber, course, attendanceStatus, dateMarked, unit, venueId)
-        VALUES (%s, %s, %s, %s, %s, %s)
-        """
-        # Assuming 'Present' status. Adjust if your schema uses different values.
-        cursor.execute(insert_query, (reg_number, selected_course, 'Present', datetime.now(), unit_code, venue_id)) 
-        conn.commit()
+        with conn:
+            with conn.cursor() as cursor:
+                # Serialize attendance writers using this same lock.
+                cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                               (f"attendance:{reg_number}:{unit_code}:{venue_id}",))
+                cursor.execute("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM tblattendance
+                        WHERE studentregistrationnumber = %s
+                          AND unit = %s AND venueid = %s
+                          AND datemarked = CURRENT_DATE
+                    )
+                """, (reg_number, unit_code, str(venue_id)))
+                already_marked = cursor.fetchone()[0]
+                if not already_marked:
+                    cursor.execute("""
+                        INSERT INTO tblattendance
+                            (studentregistrationnumber, course, attendancestatus,
+                             datemarked, unit, venueid)
+                        VALUES (%s, %s, %s, CURRENT_DATE, %s, %s)
+                    """, (reg_number, selected_course, 'Present', unit_code, str(venue_id)))
 
         attended_students_session.add(reg_number)
-        print(f"✅ Attendance marked in DB for {reg_number} for {unit_code} at {venue_id} at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-
+        if not already_marked:
+            print(f"Attendance marked in DB for {reg_number} for {unit_code} at {venue_id}", flush=True)
     except Exception as e:
-        print(f"Error marking attendance in DB for {reg_number}: {e}")
-        if conn and conn.is_connected():
-             conn.rollback() # Roll back the transaction on error
-    finally:
-        if cursor:
-            cursor.close()
-        if conn and conn.is_connected():
-             # Note: Keep the connection open if Attendance.py runs for a long time,
-             # or close it and reopen for each mark if performance is not critical.
-             # Closing it here for simplicity in this example.
-             conn.close()
+        print(f"Error marking attendance in DB for {reg_number}: {e}", flush=True)
+
 
 def bring_window_to_front(window_name):
     """Bring OpenCV window to front - works on Windows"""
@@ -223,34 +195,11 @@ def bring_window_to_front(window_name):
     return False
 
 
-# Initialize video capture - try multiple methods
-print("Attempting to initialize camera...")
-cap = None
-
-# Method 1: Try DirectShow (Windows)
-for camera_index in [0, 1]:
-    cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
-    if cap is not None and cap.isOpened():
-        print(f"Successfully opened camera {camera_index} using DirectShow")
-        ret, test_frame = cap.read()
-        if ret:
-            break
-        cap.release()
-
-# Method 2: Try default backend if DirectShow failed
-if cap is None or not cap.isOpened():
-    for camera_index in [0, 1]:
-        cap = cv2.VideoCapture(camera_index)
-        if cap is not None and cap.isOpened():
-            print(f"Successfully opened camera {camera_index} using default backend")
-            ret, test_frame = cap.read()
-            if ret:
-                break
-            cap.release()
-
-if cap is None or not cap.isOpened():
-    print("Error: Could not open any camera. Please ensure your camera is connected and not in use by another application.")
-    exit(1)
+# Initialize video capture
+cap = cv2.VideoCapture(1)
+if not cap.isOpened():
+    print("Error: Could not open video capture")
+    exit()
 
 # Create named window with specific properties
 window_name = 'Face Recognition'

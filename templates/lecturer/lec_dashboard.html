@@ -1,3 +1,4 @@
+<!DOCTYPE html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
@@ -9,19 +10,6 @@
     />
   </head>
   <body>
-    <div class="custom-header">
-      <div class="header-left">
-        <img src="{{ url_for('static', filename='images/logo.png') }}" alt="University Logo" class="header-logo">
-        <div class="header-text">
-          <div class="header-title">Automated Attendance System</div>
-          <div class="header-si">Punjab Government</div>
-        </div>
-      </div>
-      <div class="header-right">
-        <img src="{{ url_for('static', filename='images/face1.png') }}" alt="Face Icon" class="header-face-icon">
-        <div class="header-system">Face Recognition Attendance System</div>
-      </div>
-    </div>
     <div class="sidebar">
         
       <ul><br>
@@ -442,60 +430,27 @@
         }
 
         // Function to fetch and update attendance status
-        // function updateAttendanceStatus(course_id, unit_id, venue_id) {
-        //     fetch(`http://127.0.0.1:5000/get_attendance_status?course_id=${course_id}&unit_id=${unit_id}&venue_id=${venue_id}`,{
-        //       credentials:"include" //send cookies/session
-        //     })
-
-        //     // fetch(`${BASE_URL}/get_attendance_status?course_id=${course_id}&unit_id=${unit_id}&venue_id=${venue_id}`)
-        //     // console.log(`${BASE_URL}/get_attendance_status?course_id=${course_id}&unit_id=${unit_id}&venue_id=${venue_id}`)
-
-        //         .then(response => response.json())
-        //         .then(attendanceData => {
-        //             // attendanceData is a mapping: { regNo: "Present"/"Absent" }
-        //             for (const regNo in attendanceData) {
-        //                 const status = attendanceData[regNo];
-        //                 const attendanceCell = studentTableBody.querySelector(`td[data-regno="${regNo.trim().toUpperCase()}"]`);
-        //                 if (attendanceCell) {
-        //                     attendanceCell.textContent = status;
-        //                     if (status === 'Present') {
-        //                         attendanceCell.style.color = 'green';
-        //                         attendanceCell.style.fontWeight = 'bold';
-        //                     } else {
-        //                         attendanceCell.style.color = '';
-        //                         attendanceCell.style.fontWeight = '';
-        //                     }
-        //                 }
-        //             }
-        //         });
-        // }
-
-        const BASE_URL = "https://127.0.0.1:5000";
-
         function updateAttendanceStatus(course_id, unit_id, venue_id) {
-    fetch(`${BASE_URL}/get_attendance_status?course_id=${course_id}&unit_id=${unit_id}&venue_id=${venue_id}`, {
-        credentials: "include" // send cookies/session
-    })
-    .then(response => response.json())
-    .then(attendanceData => {
-        for (const regNo in attendanceData) {
-            const status = attendanceData[regNo];
-            const attendanceCell = studentTableBody.querySelector(`td[data-regno="${regNo.trim().toUpperCase()}"]`);
-            if (attendanceCell) {
-                attendanceCell.textContent = status;
-                if (status === 'Present') {
-                    attendanceCell.style.color = 'green';
-                    attendanceCell.style.fontWeight = 'bold';
-                } else {
-                    attendanceCell.style.color = '';
-                    attendanceCell.style.fontWeight = '';
-                }
-            }
+            fetch(`/get_attendance_status?course_id=${course_id}&unit_id=${unit_id}&venue_id=${venue_id}`)
+                .then(response => response.json())
+                .then(attendanceData => {
+                    // attendanceData is a mapping: { regNo: "Present"/"Absent" }
+                    for (const regNo in attendanceData) {
+                        const status = attendanceData[regNo];
+                        const attendanceCell = studentTableBody.querySelector(`td[data-regno="${regNo.trim().toUpperCase()}"]`);
+                        if (attendanceCell) {
+                            attendanceCell.textContent = status;
+                            if (status === 'Present') {
+                                attendanceCell.style.color = 'green';
+                                attendanceCell.style.fontWeight = 'bold';
+                            } else {
+                                attendanceCell.style.color = '';
+                                attendanceCell.style.fontWeight = '';
+                            }
+                        }
+                    }
+                });
         }
-    })
-    .catch(err => console.error("Error fetching attendance:", err));
-}
-
 
         // Function to start polling for attendance updates
         function startAttendancePolling(course_id, unit_id, venue_id) {

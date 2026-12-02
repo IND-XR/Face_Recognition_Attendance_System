@@ -1,1 +1,14 @@
 /.venv
+# Environment variables
+.env
+.env.local
+
+# Supabase temporary files
+supabase/.temp/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Private key
+key.pem
